@@ -2,9 +2,14 @@
 import asyncio
 import random
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 import httpx
 from .config import TMS_BASE_URL
+
+
+_SHARED_LIMITERS = {}
 
 
 class TokenBucket:
@@ -30,15 +35,44 @@ class TokenBucket:
 
 class TMSClient:
     MAX_ATTEMPTS = 5
-    MAX_RETRY_WAIT = 30
+    MAX_RETRY_WAIT = 60
 
     def __init__(self, api_key: str, base_url: str = TMS_BASE_URL):
         self.base_url = base_url.rstrip("/")
         self.client = httpx.AsyncClient(
-            timeout=20,
+            timeout=httpx.Timeout(
+                connect=5.0,
+                read=15.0,
+                write=10.0,
+                pool=5.0,
+            ),
             headers={"Authorization": f"Bearer {api_key}"}
         )
-        self.limiter = TokenBucket(rate=0.45, capacity=3)
+        limiter_key = (api_key, self.base_url)
+        if limiter_key not in _SHARED_LIMITERS:
+            _SHARED_LIMITERS[limiter_key] = TokenBucket(
+                rate=30 / 60,
+                capacity=1,
+            )
+        self.limiter = _SHARED_LIMITERS[limiter_key]
+
+    @staticmethod
+    def _retry_after_seconds(value):
+        if not value:
+            return None
+        try:
+            return max(0.0, float(value))
+        except (TypeError, ValueError):
+            try:
+                retry_at = parsedate_to_datetime(value)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(
+                0.0,
+                (retry_at - datetime.now(timezone.utc)).total_seconds(),
+            )
 
     async def request(
         self, method: str, path: str, *,
@@ -60,52 +94,72 @@ class TMSClient:
                     headers=headers
                 )
 
-                if response.status_code == 429:
+                if response.status_code == 429 or response.status_code >= 500:
                     if attempt == self.MAX_ATTEMPTS - 1:
                         response.raise_for_status()
 
-                    retry_after = response.headers.get("Retry-After", "")
-                    try:
-                        server_wait = max(0.0, float(retry_after))
-                    except (TypeError, ValueError):
-                        server_wait = 0.0
+                    server_wait = self._retry_after_seconds(
+                        response.headers.get("Retry-After")
+                    )
+                    if (
+                        server_wait is not None
+                        and server_wait > self.MAX_RETRY_WAIT
+                    ):
+                        response.raise_for_status()
 
                     backoff = min(8.0, 0.5 * (2 ** attempt))
-                    wait = min(
-                        self.MAX_RETRY_WAIT,
-                        max(server_wait, backoff)
+                    wait = max(
+                        server_wait or 0.0,
+                        backoff + random.random() * 0.2,
                     )
                     await asyncio.sleep(wait)
                     continue
 
-                if response.status_code >= 500:
-                    response.raise_for_status()
-
                 response.raise_for_status()
                 return response.json() if response.content else {}
 
-            except (
-                httpx.TimeoutException,
-                httpx.NetworkError,
-                httpx.HTTPStatusError
-            ) as exc:
-                if (
-                    isinstance(exc, httpx.HTTPStatusError)
-                    and exc.response.status_code < 500
-                ):
-                    raise
-
+            except httpx.RequestError:
                 if attempt == self.MAX_ATTEMPTS - 1:
                     raise
 
                 wait = min(8.0, 0.5 * (2 ** attempt))
                 await asyncio.sleep(wait + random.random() * 0.2)
 
+            except httpx.HTTPStatusError as exc:
+                status_code = exc.response.status_code
+                if status_code < 500 or status_code == 429:
+                    raise
+
+                retry_after = self._retry_after_seconds(
+                    exc.response.headers.get("Retry-After")
+                )
+                if (
+                    retry_after is not None
+                    and retry_after > self.MAX_RETRY_WAIT
+                ):
+                    raise
+                if attempt == self.MAX_ATTEMPTS - 1:
+                    raise
+
+                wait = min(8.0, 0.5 * (2 ** attempt))
+                wait = max(
+                    retry_after or 0.0,
+                    wait + random.random() * 0.2,
+                )
+                await asyncio.sleep(wait)
+
         raise RuntimeError("TMS retries exhausted")
 
     MAX_PAGES = 100
 
-    async def get_ndr(self, status="open", per_page=50):
+    async def get_ndr(
+        self,
+        status="open",
+        per_page=50,
+        max_pages=None,
+        return_status=False,
+        timeout_seconds=None,
+    ):
         if not isinstance(per_page, int) or isinstance(per_page, bool) or per_page < 1:
             raise ValueError("per_page must be a positive integer")
 
@@ -113,30 +167,107 @@ class TMSClient:
         seen_pages = set()
         seen_awbs = set()
         all_rows = []
+        warning = None
+        complete = True
+        page_limit = self.MAX_PAGES if max_pages is None else max_pages
+        if not isinstance(page_limit, int) or isinstance(page_limit, bool) or page_limit < 1:
+            raise ValueError("max_pages must be a positive integer")
+        if timeout_seconds is not None and (
+            not isinstance(timeout_seconds, (int, float))
+            or isinstance(timeout_seconds, bool)
+            or timeout_seconds <= 0
+        ):
+            raise ValueError("timeout_seconds must be a positive number")
+        deadline = (
+            time.monotonic() + timeout_seconds
+            if timeout_seconds is not None
+            else None
+        )
 
         while page is not None:
             if page in seen_pages:
+                if return_status:
+                    complete = False
+                    warning = f"TMS pagination loop detected at page {page}"
+                    break
                 raise RuntimeError(f"TMS pagination loop detected at page {page}")
 
-            if len(seen_pages) >= self.MAX_PAGES:
+            if len(seen_pages) >= page_limit:
+                if return_status:
+                    complete = False
+                    warning = f"TMS pagination reached the configured limit of {page_limit} pages"
+                    break
                 raise RuntimeError(
-                    f"TMS pagination exceeded maximum of {self.MAX_PAGES} pages"
+                    f"TMS pagination exceeded maximum of {page_limit} pages"
                 )
 
             if not isinstance(page, int) or isinstance(page, bool) or page < 1:
                 raise RuntimeError("TMS returned an invalid next_page value")
 
+            remaining = None
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    complete = False
+                    warning = (
+                        "TMS NDR fetch exceeded its configured time limit"
+                    )
+                    break
+
             seen_pages.add(page)
 
-            data = await self.request(
-                "GET",
-                "/v1/ndr",
-                params={
-                    "status": status,
-                    "page": page,
-                    "per_page": per_page
-                }
-            )
+            try:
+                if remaining is None:
+                    data = await self.request(
+                        "GET",
+                        "/v1/ndr",
+                        params={
+                            "status": status,
+                            "page": page,
+                            "per_page": per_page
+                        }
+                    )
+                else:
+                    data = await asyncio.wait_for(
+                        self.request(
+                            "GET",
+                            "/v1/ndr",
+                            params={
+                                "status": status,
+                                "page": page,
+                                "per_page": per_page
+                            }
+                        ),
+                        timeout=remaining,
+                    )
+            except TimeoutError:
+                complete = False
+                warning = "TMS NDR fetch exceeded its configured time limit"
+                break
+            except Exception as exc:
+                complete = False
+                status_code = getattr(
+                    getattr(exc, "response", None),
+                    "status_code",
+                    None,
+                )
+                if status_code == 401:
+                    warning = "TMS authentication failed (HTTP 401)"
+                elif status_code == 403:
+                    warning = "TMS access was forbidden (HTTP 403)"
+                elif status_code == 429:
+                    warning = "TMS rate limit was exceeded (HTTP 429)"
+                elif status_code is not None and status_code >= 500:
+                    warning = (
+                        f"TMS server error on page {page} (HTTP {status_code})"
+                    )
+                elif isinstance(exc, httpx.TimeoutException):
+                    warning = f"TMS request timed out on page {page}"
+                elif isinstance(exc, httpx.RequestError):
+                    warning = f"TMS network error on page {page}"
+                else:
+                    warning = f"TMS page {page} failed"
+                break
 
             if not isinstance(data, dict):
                 raise RuntimeError("TMS returned an invalid pagination response")
@@ -164,15 +295,36 @@ class TMSClient:
                     or isinstance(next_page, bool)
                     or next_page < 1
                 ):
+                    if return_status:
+                        complete = False
+                        warning = "TMS returned an invalid next_page value"
+                        page = None
+                        continue
                     raise RuntimeError("TMS returned an invalid next_page value")
 
                 if next_page in seen_pages:
+                    if return_status:
+                        complete = False
+                        warning = f"TMS pagination loop detected at page {next_page}"
+                        page = None
+                        continue
                     raise RuntimeError(
                         f"TMS pagination loop detected at page {next_page}"
                     )
 
             page = next_page
 
+        if len(seen_pages) >= page_limit and page is not None:
+            complete = False
+            warning = f"TMS pagination reached the configured limit of {page_limit} pages"
+
+        if return_status:
+            return {
+                "rows": all_rows,
+                "complete": complete,
+                "warning": warning,
+                "fetched_pages": len(seen_pages),
+            }
         return all_rows
 
     async def shipment(self, awb):

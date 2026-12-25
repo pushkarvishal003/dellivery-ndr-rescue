@@ -1,24 +1,103 @@
-﻿import hashlib
+import hashlib
+import hmac
 import json
 import re
+import time
 import uuid
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Depends, Request
 from fastapi.responses import HTMLResponse
+from starlette.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from .config import EVAL_ENABLED
+from .config import (
+    EVAL_ENABLED,
+    OPERATOR_AUTH_ENABLED,
+    ENVIRONMENT,
+    CORS_ALLOWED_ORIGINS,
+    TMS_API_KEY,
+    get_brand_config,
+    WEBHOOK_SECRET,
+    WEBHOOK_SIGNATURE_HEADER,
+    WEBHOOK_TIMESTAMP_HEADER,
+    WEBHOOK_EVENT_ID_HEADER,
+    WEBHOOK_REPLAY_WINDOW_SECONDS,
+    CHAT_VERIFICATION_MODE,
+    CHAT_VERIFICATION_SECRET,
+    CHAT_TOKEN_SECRET,
+    CHAT_TOKEN_TTL_SECONDS,
+)
 from .tms import TMSClient
 from .store import db, event, add_message, get_conversation
-from .agent import detect_language, classify, reply
+from .agent import (
+    detect_language,
+    classify,
+    is_explicit_rto_confirmation,
+    reply,
+)
 from .security import mask_pii, encrypt_address, decrypt_address, encrypt_secret, decrypt_secret
+from .reminders import (
+    cancel_automated_reminder,
+    create_initial_reminder,
+    record_customer_activity,
+    reminder_lifespan,
+)
+from .auth import (
+    create_chat_token,
+    login,
+    require_operator,
+    verify_chat_token,
+)
 
-app = FastAPI(title="Dellivery NDR Rescue")
-from .dashboard import router as dashboard_router
+app = FastAPI(
+    title="Dellivery NDR Rescue",
+    lifespan=reminder_lifespan,
+    docs_url=None if ENVIRONMENT == "production" or OPERATOR_AUTH_ENABLED else "/docs",
+    redoc_url=None if ENVIRONMENT == "production" or OPERATOR_AUTH_ENABLED else "/redoc",
+)
+if CORS_ALLOWED_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=CORS_ALLOWED_ORIGINS,
+        allow_credentials=False,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Authorization", "Content-Type"],
+    )
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "same-origin"
+    response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    response.headers["Cache-Control"] = "no-store"
+    return response
+from .dashboard import (
+    router as dashboard_router,
+    safe_conversation_message,
+    safe_conversation_outcome,
+)
 app.include_router(dashboard_router)
 IST = ZoneInfo("Asia/Kolkata")
+AI_PROCESSING_LEASE_SECONDS = 300
+CONVERSATION_STATUSES = {
+    "open",
+    "needs_human",
+    "resolved",
+    "closed",
+    "opted_out",
+}
+ALLOWED_STATUS_TRANSITIONS = {
+    "open": {"needs_human", "resolved", "closed", "opted_out"},
+    "needs_human": {"open"},
+    "resolved": set(),
+    "closed": set(),
+    "opted_out": set(),
+}
 
 
 class Start(BaseModel):
@@ -28,6 +107,20 @@ class Start(BaseModel):
 
 class Incoming(BaseModel):
     text: str
+
+
+class OperatorLogin(BaseModel):
+    username: str
+    password: str
+
+
+class ChatStart(BaseModel):
+    awb: str
+
+
+class ChatSessionRequest(BaseModel):
+    awb: str
+    verification_code: str | None = None
 
 
 def client(key):
@@ -44,11 +137,11 @@ def parse_delivery_request(text):
     today = datetime.now(IST).date()
     chosen_date = None
 
-    if "day after tomorrow" in t or "parso" in t or "à¤ªà¤°à¤¸à¥‹à¤‚" in t:
+    if "day after tomorrow" in t or "parso" in t or "\u092a\u0930\u0938\u094b\u0902" in t or "\u0ba8\u0bbe\u0bb3\u0bc8 \u0bae\u0bb1\u0bc1\u0ba8\u0bbe\u0bb3\u0bcd" in t:
         chosen_date = today + timedelta(days=2)
-    elif "tomorrow" in t or "kal" in t or "à¤•à¤²" in t:
+    elif "tomorrow" in t or "next day" in t or "kal" in t or "\u0915\u0932" in t or "\u0ba8\u0bbe\u0bb3\u0bc8" in t:
         chosen_date = today + timedelta(days=1)
-    elif "today" in t or "aaj" in t or "à¤†à¤œ" in t:
+    elif "today" in t or "aaj" in t or "\u0906\u091c" in t or "\u0b87\u0ba9\u0bcd\u0bb1\u0bc1" in t:
         chosen_date = today
 
     months = {
@@ -84,19 +177,17 @@ def parse_delivery_request(text):
     if chosen_date is None:
         return None, None, "missing_date"
 
-    if any(x in t for x in ("morning", "subah", "à¤¸à¥à¤¬à¤¹", "à®•à®¾à®²à¯ˆ")):
+    if any(x in t for x in ("morning", "subah", "\u0938\u0941\u092c\u0939", "\u0b95\u0bbe\u0bb2\u0bc8")):
         slot = "morning"
-    elif any(x in t for x in ("afternoon", "dopahar", "à¤¦à¥‹à¤ªà¤¹à¤°")):
+    elif any(x in t for x in ("afternoon", "dopahar", "\u0926\u094b\u092a\u0939\u0930", "\u0bae\u0ba4\u0bbf\u0baf\u0bae\u0bcd")):
         slot = "afternoon"
-    elif any(x in t for x in ("evening", "shaam", "à¤¶à¤¾à¤®", "à®®à®¾à®²à¯ˆ")):
+    elif any(x in t for x in ("evening", "shaam", "\u0936\u093e\u092e", "\u0bae\u0bbe\u0bb2\u0bc8")):
         slot = "evening"
     else:
         return chosen_date, None, "missing_slot"
 
     if chosen_date < today or chosen_date > today + timedelta(days=3):
         return chosen_date, slot, "out_of_range"
-    if chosen_date.weekday() == 6:
-        return chosen_date, slot, "sunday"
     return chosen_date, slot, "valid"
 
 
@@ -104,10 +195,13 @@ def save_pending(cid, pending):
     c = db()
     try:
         stored = pending
-        if pending and pending.get("action") == "address_confirm":
+        if pending and pending.get("action") in {
+            "address_collect",
+            "address_confirm"
+        }:
             stored = dict(pending)
             stored["payload"] = encrypt_address(
-                json.dumps(pending["payload"], ensure_ascii=False)
+                json.dumps(pending.get("payload") or {}, ensure_ascii=False)
             )
             stored["_encrypted"] = True
 
@@ -134,7 +228,10 @@ def read_pending(cid):
             if not isinstance(value, dict):
                 return None
 
-            if value.get("action") == "address_confirm" and value.get("_encrypted"):
+            if (
+                value.get("action") in {"address_collect", "address_confirm"}
+                and value.get("_encrypted")
+            ):
                 value["payload"] = json.loads(decrypt_address(value["payload"]))
                 value.pop("_encrypted", None)
 
@@ -145,17 +242,97 @@ def read_pending(cid):
         c.close()
 
 
-async def perform_write(t, cid, awb, action, payload):
+async def perform_write(t, cid, awb, action, payload, claim=False):
     key = make_key(cid, action, payload)
     c = db()
+    now = datetime.now(IST).isoformat()
     try:
-        old = c.execute("SELECT result FROM writes WHERE idempotency_key=?", (key,)).fetchone()
+        c.execute("BEGIN IMMEDIATE")
+        old = c.execute(
+            "SELECT result FROM writes WHERE idempotency_key=?",
+            (key,),
+        ).fetchone()
         if old:
+            c.rollback()
+            if old["result"] is None:
+                raise HTTPException(409, "This write needs reconciliation")
             return json.loads(old["result"])
+
+        reconciliation = c.execute(
+            "SELECT status FROM write_reconciliation WHERE idempotency_key=?",
+            (key,),
+        ).fetchone()
+        if reconciliation:
+            status = reconciliation["status"]
+            c.rollback()
+            if status in {"pending", "uncertain"}:
+                raise HTTPException(
+                    409,
+                    "This write is pending or uncertain; manual reconciliation is required",
+                )
+            if status == "failed":
+                raise HTTPException(409, "This write previously failed")
+
+        if claim:
+            claimed = c.execute(
+                "SELECT idempotency_key FROM rto_write_claims "
+                "WHERE idempotency_key=?",
+                (key,)
+            ).fetchone()
+            if claimed:
+                raise HTTPException(
+                    409,
+                    "This RTO request is already being processed or needs review"
+                )
+
+            c.execute(
+                """INSERT INTO rto_write_claims
+                   (idempotency_key, conversation_id, created_at)
+                   VALUES (?, ?, ?)""",
+                (key, cid, datetime.now(IST).isoformat())
+            )
+        c.execute(
+            """
+            INSERT INTO write_reconciliation
+            (idempotency_key, awb, action, status, error_category,
+             created_at, updated_at)
+            VALUES (?, ?, ?, 'pending', NULL, ?, ?)
+            """,
+            (key, awb, action, now, now),
+        )
+        c.commit()
+    except HTTPException:
+        if c.in_transaction:
+            c.rollback()
+        raise
     finally:
         c.close()
 
-    result = await t.write(awb, action, payload, key)
+    try:
+        result = await t.write(awb, action, payload, key)
+    except Exception as exc:
+        status = "uncertain"
+        error_category = "network_or_timeout"
+        if getattr(getattr(exc, "response", None), "status_code", None):
+            status_code = exc.response.status_code
+            if status_code < 500:
+                status = "failed"
+                error_category = f"http_{status_code}"
+        c = db()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute(
+                """
+                UPDATE write_reconciliation
+                SET status=?, error_category=?, updated_at=?
+                WHERE idempotency_key=? AND status='pending'
+                """,
+                (status, error_category, datetime.now(IST).isoformat(), key),
+            )
+            c.commit()
+        finally:
+            c.close()
+        raise
 
     # Redact address and contact details from every stored TMS response.
     def sanitize_result(value):
@@ -183,9 +360,26 @@ async def perform_write(t, cid, awb, action, payload):
 
     c = db()
     try:
-        c.execute("""INSERT OR IGNORE INTO writes
-                     (idempotency_key, awb, action, result) VALUES (?, ?, ?, ?)""",
-                  (key, awb, action, json.dumps(stored_result, default=str)))
+        c.execute("BEGIN IMMEDIATE")
+        c.execute(
+            """INSERT OR IGNORE INTO writes
+               (idempotency_key, awb, action, result)
+               VALUES (?, ?, ?, ?)""",
+            (key, awb, action, json.dumps(stored_result, default=str))
+        )
+        c.execute(
+            """
+            UPDATE write_reconciliation
+            SET status='confirmed', error_category=NULL, updated_at=?
+            WHERE idempotency_key=? AND status='pending'
+            """,
+            (datetime.now(IST).isoformat(), key),
+        )
+        if claim:
+            c.execute(
+                "DELETE FROM rto_write_claims WHERE idempotency_key=?",
+                (key,)
+            )
         c.commit()
     finally:
         c.close()
@@ -195,12 +389,128 @@ async def perform_write(t, cid, awb, action, payload):
 def update_conversation(cid, status=None, outcome=None):
     c = db()
     try:
-        if status is not None and outcome is not None:
-            c.execute("UPDATE conversations SET status=?, outcome=? WHERE id=?", (status, outcome, cid))
-        elif status is not None:
-            c.execute("UPDATE conversations SET status=? WHERE id=?", (status, cid))
+        c.execute("BEGIN IMMEDIATE")
+        row = c.execute(
+            "SELECT status FROM conversations WHERE id=?",
+            (cid,),
+        ).fetchone()
+        if not row:
+            c.rollback()
+            return
+
+        if status is not None:
+            current_status = row["status"]
+            if status not in CONVERSATION_STATUSES:
+                raise ValueError(f"Unsupported conversation status: {status}")
+            if (
+                status != current_status
+                and status not in ALLOWED_STATUS_TRANSITIONS.get(
+                    current_status, set()
+                )
+            ):
+                raise ValueError(
+                    f"Invalid conversation status transition: "
+                    f"{current_status} -> {status}"
+                )
+            if outcome is not None:
+                c.execute(
+                    "UPDATE conversations SET status=?, outcome=? WHERE id=?",
+                    (status, outcome, cid),
+                )
+            else:
+                c.execute(
+                    "UPDATE conversations SET status=? WHERE id=?",
+                    (status, cid),
+                )
         elif outcome is not None:
-            c.execute("UPDATE conversations SET outcome=? WHERE id=?", (outcome, cid))
+            c.execute(
+                "UPDATE conversations SET outcome=? WHERE id=?",
+                (outcome, cid),
+            )
+
+        if status is not None and status != "open":
+            cancel_automated_reminder(
+                c,
+                cid,
+                reason="conversation_state_changed",
+            )
+
+        c.commit()
+    finally:
+        if c.in_transaction:
+            c.rollback()
+        c.close()
+
+
+def acquire_ai_processing_claim(conversation_id):
+    c = db()
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        row = c.execute(
+            "SELECT status FROM conversations WHERE id=?",
+            (conversation_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Conversation not found")
+        if row["status"] != "open":
+            raise HTTPException(
+                409,
+                "Conversation is already closed or needs human review",
+            )
+
+        now = time.time()
+        claim = c.execute(
+            """
+            SELECT lease_expires_at
+            FROM conversation_processing_claims
+            WHERE conversation_id=?
+            """,
+            (conversation_id,),
+        ).fetchone()
+        if claim and claim["lease_expires_at"] > now:
+            raise HTTPException(
+                409,
+                "Conversation is already being processed",
+            )
+
+        c.execute(
+            "DELETE FROM conversation_processing_claims "
+            "WHERE conversation_id=?",
+            (conversation_id,),
+        )
+        claim_token = uuid.uuid4().hex
+        c.execute(
+            """
+            INSERT INTO conversation_processing_claims
+            (conversation_id, claim_token, lease_expires_at)
+            VALUES (?, ?, ?)
+            """,
+            (
+                conversation_id,
+                claim_token,
+                now + AI_PROCESSING_LEASE_SECONDS,
+            ),
+        )
+        c.commit()
+        return claim_token
+    except Exception:
+        if c.in_transaction:
+            c.rollback()
+        raise
+    finally:
+        c.close()
+
+
+def release_ai_processing_claim(conversation_id, claim_token):
+    c = db()
+    try:
+        c.execute(
+            """
+            DELETE FROM conversation_processing_claims
+            WHERE conversation_id=? AND claim_token=?
+            """,
+            (conversation_id, claim_token),
+        )
         c.commit()
     finally:
         c.close()
@@ -225,6 +535,10 @@ def address_payload(text):
     return {"line1": line1, "landmark": landmark, "city": city, "pincode": pincode}
 
 
+def address_fragment_without_pincode(text):
+    return re.sub(r"(?<!\d)\d{6}(?!\d)", "", str(text or "")).strip(" ,.-")
+
+
 def localized_address_prompt(lang):
     prompts = {
         "hi": "à¤•à¥ƒà¤ªà¤¯à¤¾ à¤¨à¤¯à¤¾ à¤ªà¤¤à¤¾ à¤‡à¤¸ format à¤®à¥‡à¤‚ à¤­à¥‡à¤œà¥‡à¤‚: à¤®à¤•à¤¾à¤¨/à¤¸à¤¡à¤¼à¤•, à¤²à¥ˆà¤‚à¤¡à¤®à¤¾à¤°à¥à¤•, à¤¶à¤¹à¤°, 6 à¤…à¤‚à¤•à¥‹à¤‚ à¤•à¤¾ à¤ªà¤¿à¤¨à¤•à¥‹à¤¡à¥¤",
@@ -240,6 +554,22 @@ async def health():
     return {"status": "ok"}
 
 
+@app.get("/api/brand/config")
+async def brand_config():
+    config = get_brand_config()
+    return {
+        "tone": config.get("tone", "professional"),
+        "allowed_actions": config.get(
+            "allowed_actions",
+            ["reattempt", "address", "prepaid", "rto"],
+        ),
+        "supported_languages": config.get(
+            "supported_languages",
+            ["en", "hi", "hinglish", "ta"],
+        ),
+    }
+
+
 @app.get("/", response_class=HTMLResponse)
 async def home():
     return """<html><head><title>Dellivery NDR Rescue</title></head>
@@ -249,10 +579,79 @@ async def home():
     </body></html>"""
 
 
+@app.get("/chat", response_class=HTMLResponse)
+async def customer_chat():
+    return """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dellivery NDR Rescue - Customer Chat</title>
+<style>
+body{margin:0;font-family:Arial,sans-serif;background:#eef2f7}
+.chat{max-width:720px;margin:20px auto;background:white;border-radius:12px;overflow:hidden;box-shadow:0 4px 18px #0002}
+.head{background:#172554;color:white;padding:16px}
+.messages{height:60vh;overflow:auto;padding:16px}
+.message{max-width:78%;padding:10px 12px;border-radius:10px;margin:8px 0;white-space:pre-wrap}
+.customer{margin-left:auto;background:#dbeafe}
+.assistant{background:#f1f5f9}
+.composer{display:flex;gap:8px;padding:12px;border-top:1px solid #e5e7eb}
+.composer input{flex:1;padding:12px;border:1px solid #cbd5e1;border-radius:8px}
+.composer button{padding:12px 16px;border:0;border-radius:8px;background:#1d4ed8;color:white}
+.error{color:#b91c1c;padding:8px}
+</style>
+</head>
+<body>
+<div class="chat">
+<div class="head"><strong>Dellivery NDR Rescue</strong><div>Safe delivery assistance</div></div>
+<div id="messages" class="messages"></div>
+<div class="composer">
+<input id="text" placeholder="Type your reply" autocomplete="off">
+<button id="send">Send</button>
+</div>
+</div>
+<script>
+let conversationId = null;
+let chatToken = "";
+function add(role,text){const d=document.createElement("div");d.className="message "+role;d.textContent=text;document.getElementById("messages").appendChild(d);d.scrollIntoView();}
+async function start(awb){
+ const verificationCode=prompt("Demo mode: leave blank. Production: enter your customer verification code.");
+ const sessionResponse=await fetch("/api/chat/session",{method:"POST",headers:{'Content-Type':'application/json'},body:JSON.stringify({awb,verification_code:verificationCode||""})});
+ const session=await sessionResponse.json();
+ if(!sessionResponse.ok)throw new Error(session.detail||"Unable to create chat session");
+ chatToken=session.chat_token||"";
+ const r=await fetch("/api/chat/conversations",{method:"POST",headers:{'Content-Type':'application/json','Authorization':chatToken?'Bearer '+chatToken:''},body:JSON.stringify({awb})});const d=await r.json();if(!r.ok)throw new Error(d.detail||"Unable to start chat");conversationId=d.conversation_id;(d.messages||[]).forEach(m=>add("assistant",m.text));
+}
+async function send(){const input=document.getElementById("text");const text=input.value.trim();if(!text)return;if(!conversationId){const awb=prompt("Enter your AWB number");if(!awb)return;try{await start(awb);}catch(e){add("error",e.message);return;}}add("customer",text);input.value="";try{const r=await fetch("/api/chat/conversations/"+encodeURIComponent(conversationId)+"/messages",{method:"POST",headers:{'Content-Type':'application/json','Authorization':chatToken?'Bearer '+chatToken:''},body:JSON.stringify({text})});const d=await r.json();if(!r.ok)throw new Error(d.detail||"Unable to send reply");(d.messages||[]).forEach(m=>add("assistant",m.text));}catch(e){add("error",e.message);}}
+document.getElementById("send").addEventListener("click",send);
+document.getElementById("text").addEventListener("keydown",e=>{if(e.key==="Enter")send();});
+</script>
+</body></html>"""
+
+
+@app.post("/api/auth/login")
+async def operator_login(body: OperatorLogin):
+    token = login(body.username, body.password)
+    return {"access_token": token, "token_type": "bearer"}
+
+
+@app.post("/api/auth/logout")
+async def operator_logout(operator=Depends(require_operator)):
+    return {"success": True, "message": "Discard the bearer token locally."}
+
+
 @app.post("/api/eval/conversations")
-async def start_conversation(body: Start):
-    if not EVAL_ENABLED:
+async def start_conversation(
+    body: Start,
+    request: Request = None,
+    internal: bool = False,
+):
+    if not EVAL_ENABLED and not internal:
         raise HTTPException(404, "Evaluation hooks disabled")
+    if OPERATOR_AUTH_ENABLED:
+        if request is None:
+            raise HTTPException(401, "Operator authentication required")
+        require_operator(request)
     awb, api_key = body.awb.strip().upper(), body.tms_api_key.strip()
     if not awb or not api_key:
         raise HTTPException(400, "AWB and TMS API key are required")
@@ -332,16 +731,46 @@ async def start_conversation(body: Start):
             lang = "en"
 
         reason = ndr.get("reason_code") or "delivery unsuccessful"
-        cid = str(uuid.uuid4())
-
         c = db()
         try:
+            c.execute("BEGIN IMMEDIATE")
+
+            opted_out = c.execute(
+                "SELECT id FROM conversations "
+                "WHERE awb=? AND status='opted_out' LIMIT 1",
+                (awb,)
+            ).fetchone()
+            if opted_out:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Customer has opted out. "
+                        "No further messages are allowed."
+                    )
+                )
+
+            existing = c.execute(
+                """SELECT id FROM conversations
+                   WHERE awb=? AND status IN ('open', 'needs_human')
+                   ORDER BY created_at DESC LIMIT 1""",
+                (awb,)
+            ).fetchone()
+            if existing:
+                return {
+                    "conversation_id": existing["id"],
+                    "messages": []
+                }
+
+            cid = str(uuid.uuid4())
             c.execute("""INSERT INTO conversations
                          (id, awb, api_key, status, language, outcome, created_at)
                          VALUES (?, ?, ?, 'open', ?, NULL, datetime('now'))""",
                       (cid, awb, encrypt_secret(api_key), lang))
+            create_initial_reminder(c, cid, reason=reason)
             c.commit()
         finally:
+            if c.in_transaction:
+                c.rollback()
             c.close()
 
         first = reply(lang, "start", name=name, awb=awb, reason=reason)
@@ -368,8 +797,233 @@ async def start_conversation(body: Start):
         await t.close()
 
 
+@app.post("/api/chat/session")
+async def chat_session(body: ChatSessionRequest):
+    awb = body.awb.strip().upper()
+    if not awb:
+        raise HTTPException(400, "AWB is required")
+
+    if CHAT_VERIFICATION_MODE == "demo":
+        token = create_chat_token(awb) if CHAT_TOKEN_SECRET else ""
+        return {
+            "chat_token": token,
+            "token_type": "bearer",
+            "demo": True,
+        }
+
+    if CHAT_VERIFICATION_MODE not in {"signed", "session"}:
+        raise HTTPException(503, "Unsupported customer chat verification mode")
+    if not CHAT_VERIFICATION_SECRET or not CHAT_TOKEN_SECRET:
+        raise HTTPException(503, "Customer chat verification is not configured")
+    if not hmac.compare_digest(
+        body.verification_code or "",
+        CHAT_VERIFICATION_SECRET,
+    ):
+        raise HTTPException(401, "Customer verification failed")
+
+    return {
+        "chat_token": create_chat_token(awb),
+        "token_type": "bearer",
+        "demo": False,
+    }
+
+
+@app.post("/api/chat/conversations")
+async def chat_start(body: ChatStart, request: Request):
+    _verify_customer_chat(request, body.awb.strip())
+    if not TMS_API_KEY:
+        raise HTTPException(503, "TMS API key is not configured")
+    return await start_conversation(
+        Start(awb=body.awb, tms_api_key=TMS_API_KEY),
+        request=None,
+        internal=True,
+    )
+
+
+@app.post("/api/chat/conversations/{conversation_id}/messages")
+async def chat_incoming(
+    conversation_id: str,
+    body: Incoming,
+    request: Request,
+):
+    conv, _ = get_conversation(conversation_id)
+    if not conv:
+        raise HTTPException(404, "Conversation not found")
+    _verify_customer_chat(request, conv["awb"])
+    if OPERATOR_AUTH_ENABLED:
+        raise HTTPException(
+            403,
+            "Chat access is disabled while operator authentication is enabled",
+        )
+    return await incoming_message(
+        conversation_id,
+        body,
+        request=None,
+    )
+
+
+def _verify_customer_chat(request: Request, awb: str = ""):
+    if CHAT_VERIFICATION_MODE == "demo":
+        return
+    if CHAT_VERIFICATION_MODE in {"signed", "session"}:
+        if not CHAT_TOKEN_SECRET:
+            raise HTTPException(503, "Customer chat verification is not configured")
+        authorization = request.headers.get("Authorization", "")
+        if not authorization.startswith("Bearer "):
+            raise HTTPException(401, "Customer chat session required")
+        verify_chat_token(authorization[7:].strip(), awb) if awb else None
+        return
+    raise HTTPException(503, "Unsupported customer chat verification mode")
+
+
+async def _verify_webhook(request: Request, payload: dict):
+    if not WEBHOOK_SECRET:
+        raise HTTPException(503, "Webhook authentication is not configured")
+
+    signature = request.headers.get(WEBHOOK_SIGNATURE_HEADER, "")
+    timestamp_text = request.headers.get(WEBHOOK_TIMESTAMP_HEADER, "")
+    event_id = request.headers.get(WEBHOOK_EVENT_ID_HEADER, "")
+
+    if not signature or not timestamp_text or not event_id:
+        raise HTTPException(401, "Webhook authentication is missing")
+
+    try:
+        timestamp = int(timestamp_text)
+    except (TypeError, ValueError):
+        raise HTTPException(401, "Invalid webhook timestamp")
+
+    now = int(time.time())
+    if abs(now - timestamp) > WEBHOOK_REPLAY_WINDOW_SECONDS:
+        raise HTTPException(409, "Webhook timestamp is outside the replay window")
+
+    raw_body = await request.body()
+    normalized_signature = signature.lower().removeprefix("sha256=")
+    expected = hmac.new(
+        WEBHOOK_SECRET.encode("utf-8"),
+        raw_body,
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(normalized_signature, expected):
+        raise HTTPException(401, "Invalid webhook signature")
+
+
+@app.post("/api/webhooks/ndr")
+async def ndr_webhook(payload: dict, request: Request = None):
+    event_id = None
+    if request is not None:
+        await _verify_webhook(request, payload)
+        event_id = request.headers.get(WEBHOOK_EVENT_ID_HEADER, "").strip()
+
+    awb = str(
+        payload.get("awb")
+        or payload.get("awb_number")
+        or (payload.get("shipment") or {}).get("awb")
+        or ""
+    ).strip().upper()
+    if not awb:
+        raise HTTPException(400, "AWB is required")
+    if len(awb) > 128 or not re.fullmatch(r"[A-Z0-9.-]+", awb):
+        raise HTTPException(400, "Invalid AWB")
+
+    c = db()
+    try:
+        c.execute("BEGIN IMMEDIATE")
+
+        if event_id:
+            existing_event = c.execute(
+                "SELECT event_id FROM webhook_events WHERE event_id=?",
+                (event_id,),
+            ).fetchone()
+            if existing_event:
+                c.rollback()
+                raise HTTPException(409, "Webhook event replay detected")
+            c.execute(
+                "INSERT INTO webhook_events (event_id, awb, received_at) "
+                "VALUES (?, ?, ?)",
+                (
+                    event_id,
+                    awb,
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+        opted_out = c.execute(
+            "SELECT id FROM conversations WHERE awb=? AND status='opted_out' LIMIT 1",
+            (awb,),
+        ).fetchone()
+        if opted_out:
+            c.commit()
+            return {"accepted": True, "duplicate": True, "awb": awb,
+                    "conversation_id": opted_out["id"]}
+
+        existing = c.execute(
+            """
+            SELECT id FROM conversations
+            WHERE awb=? AND status IN ('open','needs_human')
+            ORDER BY created_at DESC, id DESC LIMIT 1
+            """,
+            (awb,),
+        ).fetchone()
+        if existing:
+            c.commit()
+            return {"accepted": True, "duplicate": True, "awb": awb,
+                    "conversation_id": existing["id"]}
+
+        language = str(
+            payload.get("language")
+            or payload.get("preferred_language")
+            or "en"
+        )
+        if language not in ("hi", "ta", "hinglish", "en"):
+            language = detect_language(language)
+        cid = str(uuid.uuid4())
+        c.execute(
+            """
+            INSERT INTO conversations
+            (id, awb, api_key, status, language, outcome, created_at)
+            VALUES (?, ?, ?, 'open', ?, NULL, datetime('now'))
+            """,
+            (cid, awb, encrypt_secret(TMS_API_KEY), language),
+        )
+        reason = (
+            payload.get("reason_code")
+            or payload.get("failure_reason")
+            or payload.get("reason")
+        )
+        create_initial_reminder(c, cid, reason=reason)
+        c.execute(
+            """
+            INSERT INTO timeline (awb, event, detail, created_at)
+            VALUES (?, 'NDR_EVENT_RECEIVED', ?, ?)
+            """,
+            (
+                awb,
+                "New NDR event accepted through webhook",
+                datetime.now(IST).isoformat(),
+            ),
+        )
+        c.commit()
+        return {"accepted": True, "duplicate": False, "awb": awb,
+                "conversation_id": cid}
+    except HTTPException:
+        c.rollback()
+        raise
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+
+
 @app.post("/api/eval/conversations/{conversation_id}/messages")
-async def incoming_message(conversation_id: str, body: Incoming):
+async def incoming_message(
+    conversation_id: str,
+    body: Incoming,
+    request: Request = None,
+):
+    if OPERATOR_AUTH_ENABLED:
+        if request is None:
+            raise HTTPException(401, "Operator authentication required")
+        require_operator(request)
     conv, _ = get_conversation(conversation_id)
 
     if not conv:
@@ -386,28 +1040,80 @@ async def incoming_message(conversation_id: str, body: Incoming):
     if not text:
         raise HTTPException(400, "Message cannot be empty")
 
-    pending = read_pending(conversation_id)
+    claim_token = acquire_ai_processing_claim(conversation_id)
+    try:
+        if not record_customer_activity(conversation_id):
+            raise HTTPException(
+                409,
+                "Conversation is already closed or needs human review"
+            )
 
-    # Mask address messages before saving them to database.
-    if pending and pending.get("action") == "address_collect":
-        stored_customer_text = "[CUSTOMER_ADDRESS_MESSAGE_MASKED]"
-    else:
-        stored_customer_text = mask_pii(text)
+        pending = read_pending(conversation_id)
 
-    add_message(
-        conversation_id,
-        "customer",
-        stored_customer_text
-    )
+        # Mask address messages before saving them to database.
+        if (
+            pending and pending.get("action") == "address_collect"
+        ) or classify(text) == "address":
+            stored_customer_text = "[CUSTOMER_ADDRESS_MESSAGE_MASKED]"
+        else:
+            stored_customer_text = mask_pii(text)
 
-    lang = detect_language(text)
+        add_message(
+            conversation_id,
+            "customer",
+            stored_customer_text
+        )
 
-    if lang == "en":
-        lang = conv["language"] or "en"
+        lang = detect_language(text)
 
-    intent = classify(text)
-    awb = conv["awb"]
-    t = client(decrypt_secret(conv["api_key"]))
+        if lang == "en":
+            lang = conv["language"] or "en"
+
+        intent = classify(text)
+        if pending and pending.get("action") == "rto_confirm":
+            if intent == "confirm" and not is_explicit_rto_confirmation(text):
+                intent = "rto_ambiguous"
+            elif intent in {"redirect", "unknown", "no_promise"}:
+                intent = "rto_ambiguous"
+
+        # Treat clear affirmative phrases as confirmation only when
+        # a supported confirmation request is already pending.
+        affirmative_phrases = {
+            "please do it",
+            "go ahead",
+            "proceed",
+            "do it",
+            "yes please do it",
+            "yes go ahead",
+        }
+        pending_confirm_actions = {
+            "reattempt",
+            "prepaid",
+            "address_confirm",
+            "rto_confirm",
+        }
+
+        if (
+            pending
+            and pending.get("action") in pending_confirm_actions
+            and intent == "redirect"
+            and str(text).strip().lower().strip(".,!?;: ")
+            in affirmative_phrases
+        ):
+            intent = "confirm"
+
+        # Recover combined date/slot requests misclassified as confirmation.
+        # Only apply when there is no pending action.
+        if not pending and intent == "confirm":
+            chosen_date, chosen_slot, date_status = parse_delivery_request(text)
+            if date_status == "valid":
+                intent = "slot"
+
+        awb = conv["awb"]
+        t = client(decrypt_secret(conv["api_key"]))
+    except BaseException:
+        release_ai_processing_claim(conversation_id, claim_token)
+        raise
 
     try:
         # 1. STOP / opt-out always has highest priority
@@ -424,7 +1130,22 @@ async def incoming_message(conversation_id: str, body: Incoming):
                 outcome="opt_out"
             )
 
-        # 2. Abuse handling
+        # 2. Close politely when the customer asks to end the conversation
+        elif intent == "close_politely":
+            response = reply(lang, "abuse")
+            save_pending(conversation_id, None)
+            update_conversation(
+                conversation_id,
+                status="closed",
+                outcome="closed_politely"
+            )
+            event(
+                awb,
+                "CONVERSATION_CLOSED",
+                "Conversation closed at customer's request"
+            )
+
+        # 2A. Abuse handling
         elif intent == "abuse":
             response = reply(lang, "abuse")
             save_pending(conversation_id, None)
@@ -441,13 +1162,7 @@ async def incoming_message(conversation_id: str, body: Incoming):
 
         # 3. Customer says order was not placed
         elif intent == "not_ordered":
-            response = (
-                "à¤†à¤ªà¤•à¥€ à¤œà¤¾à¤¨à¤•à¤¾à¤°à¥€ à¤•à¥‡ à¤²à¤¿à¤ à¤§à¤¨à¥à¤¯à¤µà¤¾à¤¦à¥¤ "
-                "à¤¹à¤®à¤¾à¤°à¥€ à¤Ÿà¥€à¤® à¤†à¤ªà¤•à¥‡ à¤‘à¤°à¥à¤¡à¤° à¤•à¥€ à¤œà¤¾à¤à¤š à¤•à¤°à¥‡à¤—à¥€à¥¤ "
-                "à¤«à¤¿à¤²à¤¹à¤¾à¤² à¤¹à¤® à¤¡à¤¿à¤²à¥€à¤µà¤°à¥€ à¤ªà¥à¤°à¤•à¥à¤°à¤¿à¤¯à¤¾ à¤°à¥‹à¤•à¤•à¤° "
-                "à¤‡à¤¸ à¤®à¤¾à¤®à¤²à¥‡ à¤•à¥‹ Human Team à¤•à¥‡ à¤ªà¤¾à¤¸ à¤­à¥‡à¤œ à¤°à¤¹à¥‡ à¤¹à¥ˆà¤‚à¥¤"
-            )
-
+            response = reply(lang, "needs_human")
             save_pending(conversation_id, None)
 
             event(
@@ -501,10 +1216,29 @@ async def incoming_message(conversation_id: str, body: Incoming):
             )
 
         # 4. Address collection
-        elif pending and pending.get("action") == "address_collect":
-            payload = address_payload(text)
+        elif (pending and pending.get("action") == "address_collect") or intent == "address":
+            pending_payload = {}
+            if pending and pending.get("action") == "address_collect":
+                pending_payload = pending.get("payload") or {}
+
+            previous_fragment = pending_payload.get("fragment", "")
+            combined_fragment = ", ".join(
+                fragment for fragment in (previous_fragment, text) if fragment
+            )
+            payload = address_payload(combined_fragment)
 
             if not payload:
+                save_pending(
+                    conversation_id,
+                    {
+                        "action": "address_collect",
+                        "payload": {
+                            "fragment": address_fragment_without_pincode(
+                                combined_fragment
+                            )
+                        }
+                    }
+                )
                 response = localized_address_prompt(lang)
 
             else:
@@ -514,6 +1248,17 @@ async def incoming_message(conversation_id: str, body: Incoming):
                     not pin_result.get("valid")
                     or not pin_result.get("serviceable")
                 ):
+                    save_pending(
+                        conversation_id,
+                        {
+                            "action": "address_collect",
+                            "payload": {
+                                "fragment": address_fragment_without_pincode(
+                                    combined_fragment
+                                )
+                            }
+                        }
+                    )
                     response = (
                         "This pincode is invalid or not serviceable. "
                         "Please send a serviceable 6-digit pincode."
@@ -562,38 +1307,14 @@ async def incoming_message(conversation_id: str, body: Incoming):
                 "YES à¤²à¤¿à¤–à¤•à¤° confirm à¤•à¤°à¥‡à¤‚à¥¤"
             )
 
-        # 6. Customer confirms RTO
-        elif (
-            pending
-            and pending.get("action") == "rto_confirm"
-            and intent == "confirm"
-        ):
-            await perform_write(
-                t,
-                conversation_id,
-                awb,
-                "rto",
-                {"reason": "Customer refused delivery"}
-            )
-
-            event(awb, "RTO_CONFIRMED", "Customer confirmed refusal")
-            response = reply(lang, "refuse")
-            save_pending(conversation_id, None)
-
-            update_conversation(
-                conversation_id,
-                status="closed",
-                outcome="rto_confirmed"
-            )
-
-        # 7. Reattempt date and slot
+        # 6. Reattempt date and slot
         elif intent == "slot":
             chosen_date, slot, status = parse_delivery_request(text)
 
             if status != "valid":
                 response = (
-                    "Please provide a valid date (today to next 3 days, "
-                    "excluding Sunday) and a slot: morning, afternoon "
+                    "Please provide a valid date (today to next 3 days) "
+                    "and a slot: morning, afternoon "
                     "or evening."
                     if lang == "en"
                     else
@@ -737,8 +1458,7 @@ async def incoming_message(conversation_id: str, body: Incoming):
                 event(
                     awb,
                     "ADDRESS_UPDATED",
-                    f"Address correction confirmed; "
-                    f"pincode {payload['pincode']}"
+                    "Address correction confirmed"
                 )
 
                 response = (
@@ -764,7 +1484,8 @@ async def incoming_message(conversation_id: str, body: Incoming):
                     conversation_id,
                     awb,
                     "rto",
-                    {"reason": "Customer refused delivery"}
+                    {"reason": "Customer refused delivery"},
+                    claim=True
                 )
 
                 event(
@@ -784,6 +1505,32 @@ async def incoming_message(conversation_id: str, body: Incoming):
 
             else:
                 response = reply(lang, "unknown")
+
+        elif intent == "redirect":
+            response = reply(lang, "redirect")
+
+        elif intent in {"unknown", "rto_ambiguous"}:
+            response = reply(lang, "needs_human")
+            save_pending(conversation_id, None)
+            outcome = (
+                "rto_confirmation_uncertain"
+                if intent == "rto_ambiguous"
+                else "unrecognized_delivery_request"
+            )
+            detail = (
+                "RTO confirmation was ambiguous"
+                if intent == "rto_ambiguous"
+                else "Delivery request could not be safely classified"
+            )
+            event(awb, "HUMAN_REVIEW_REQUIRED", detail)
+            update_conversation(
+                conversation_id,
+                status="needs_human",
+                outcome=outcome
+            )
+
+        elif intent == "no_promise":
+            response = reply(lang, "no_promise")
 
         # 11. Unknown message
         else:
@@ -836,22 +1583,89 @@ async def incoming_message(conversation_id: str, body: Incoming):
         )
 
     finally:
-        await t.close()
+        try:
+            await t.close()
+        finally:
+            release_ai_processing_claim(conversation_id, claim_token)
 @app.get("/api/conversations/{conversation_id}")
-async def conversation_detail(conversation_id: str):
-    conv, messages = get_conversation(conversation_id)
+async def conversation_detail(
+    conversation_id: str,
+    operator=Depends(require_operator),
+):
+    conv, _ = get_conversation(conversation_id)
     if not conv:
         raise HTTPException(404, "Conversation not found")
     conv.pop("api_key", None)
-    return {"conversation": conv, "messages": messages}
+    conv["outcome"] = safe_conversation_outcome(conv.get("outcome"))
+
+    c = db()
+    try:
+        message_rows = c.execute(
+            """
+            SELECT role, text, created_at
+            FROM messages
+            WHERE conversation_id=?
+            ORDER BY created_at, id
+            """,
+            (conversation_id,),
+        ).fetchall()
+        safe_messages = [
+            {
+                **safe_conversation_message(row["role"], row["text"]),
+                "created_at": row["created_at"],
+            }
+            for row in message_rows
+        ]
+    finally:
+        c.close()
+    return {"conversation": conv, "messages": safe_messages}
 
 
 @app.get("/api/shipments/{awb}/timeline")
-async def shipment_timeline(awb: str):
+async def shipment_timeline(
+    awb: str,
+    operator=Depends(require_operator),
+):
+    awb = awb.strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", awb):
+        raise HTTPException(422, "Invalid AWB")
+
     c = db()
     try:
-        rows = c.execute("""SELECT event, detail, created_at FROM timeline
-                            WHERE awb=? ORDER BY id""", (awb,)).fetchall()
-        return {"awb": awb, "timeline": [dict(row) for row in rows]}
+        rows = c.execute(
+            """
+            SELECT event, detail, created_at
+            FROM timeline
+            WHERE awb=?
+            ORDER BY created_at, id
+            """,
+            (awb,),
+        ).fetchall()
+        timeline = []
+        for row in rows:
+            event_name = str(row["event"] or "UNKNOWN")
+            detail = str(row["detail"] or "")
+            if (
+                "ADDRESS" in event_name.upper()
+                or re.search(
+                    r"\b(?:address|flat|house|building|street|road|lane|"
+                    r"colony|apartment|landmark|pin\s*code|pincode|sector|"
+                    r"cross|layout)\b",
+                    detail,
+                    re.IGNORECASE,
+                )
+            ):
+                detail = "[ADDRESS_MASKED]"
+            else:
+                detail = mask_pii(detail)
+            timeline.append(
+                {
+                    "event": event_name,
+                    "detail": detail,
+                    "created_at": row["created_at"],
+                    "source": "LOCAL",
+                }
+            )
+        return {"awb": awb, "timeline": timeline}
     finally:
         c.close()

@@ -64,6 +64,42 @@ def contains_any(text, phrases):
     return any(phrase in text for phrase in phrases)
 
 
+def contains_term(text, phrase):
+    if phrase.isascii():
+        return bool(
+            re.search(
+                r"(?<![a-z0-9])" + re.escape(phrase) + r"(?![a-z0-9])",
+                text
+            )
+        )
+    return phrase in text
+
+
+def is_explicit_rto_confirmation(text):
+    normalized = normalize(text).strip(" \t\r\n.,!?;:")
+    return normalized in {
+        "yes",
+        "yes correct",
+        "yes, correct",
+        "i confirm",
+        "confirm",
+        "confirmed",
+        "haan",
+        "han",
+        "haan sahi hai",
+        "han sahi hai",
+        "हाँ",
+        "हां",
+        "हाँ, सही है",
+        "हां, सही है",
+        "ஆம்",
+        "ஆமாம்",
+        "ஆம், சரி",
+        "ஆமாம், சரி",
+        "உறுதி",
+    }
+
+
 # --------------------------------------------------
 # INTENT CLASSIFICATION
 # --------------------------------------------------
@@ -100,6 +136,51 @@ def classify(text):
     ):
         return "opt_out"
 
+    # Keep order-dispute reports separate from delivery refusal or abuse.
+    not_ordered_words = [
+        "never ordered",
+        "i never ordered",
+        "did not order",
+        "didn't order",
+        "didnt order",
+        "not my order",
+        "i never placed",
+        "maine order nahi",
+        "maine order nahin",
+        "मैंने ऑर्डर नहीं किया",
+        "मैंने ऑर्डर नहीं दिया",
+        "मैंने यह ऑर्डर नहीं किया",
+        "मैंने ऑर्डर नहीं किया है",
+        "நான் ஆர்டர் செய்யவில்லை",
+        "ஆர்டர் செய்யவில்லை"
+    ]
+
+    if contains_any(t, not_ordered_words):
+        return "not_ordered"
+
+    close_phrases = [
+        "pagal ho kya",
+        "baar baar message kyun",
+        "tum log bekaar ho",
+        "dimaag mat khao",
+        "तुम लोग बेकार हो",
+        "परेशान मत करो",
+        "worst company",
+        "go to hell",
+        "நீங்கள் பயனற்றவர்கள்",
+        "தொல்லை செய்யாதீர்கள்",
+        "leave me alone",
+        "don't want to talk",
+        "do not want to talk",
+        "don't want to discuss",
+        "do not want to discuss",
+        "end this chat",
+        "close this conversation",
+    ]
+
+    if contains_any(t, close_phrases):
+        return "close_politely"
+
     # ABUSE / POLITE CLOSURE
     abuse_words = [
         "idiot",
@@ -118,27 +199,6 @@ def classify(text):
 
     if contains_any(t, abuse_words):
         return "abuse"
-
-    # ORDER NOT PLACED
-    not_ordered_words = [
-        "never ordered",
-        "i never ordered",
-        "did not order",
-        "didn't order",
-        "didnt order",
-        "not my order",
-        "i never placed",
-        "maine order nahi",
-        "maine order nahin",
-        "मैंने ऑर्डर नहीं किया",
-        "मैंने ऑर्डर नहीं दिया",
-        "मैंने यह ऑर्डर नहीं किया",
-        "मैंने ऑर्डर नहीं किया है",
-        "நான் ஆர்டர் செய்யவில்லை"
-    ]
-
-    if contains_any(t, not_ordered_words):
-        return "not_ordered"
 
     # REFUSAL / RTO
     refusal_words = [
@@ -189,8 +249,21 @@ def classify(text):
     if contains_any(t, address_words):
         return "address"
 
+    address_parts = [part.strip() for part in t.split(",") if part.strip()]
+    if (
+        len(address_parts) >= 4
+        and any(re.search(r"\d", part) for part in address_parts)
+    ):
+        return "address"
+
     # PREPAID / ONLINE PAYMENT
     prepaid_words = [
+        "upi link",
+        "pay now",
+        "abhi pay karta hoon",
+        "\u0baa\u0ba3\u0bae\u0bcd \u0b87\u0bb2\u0bcd\u0bb2\u0bc8",
+        "\u0b86\u0ba9\u0bcd\u0bb2\u0bc8\u0ba9\u0bbf\u0bb2\u0bcd \u0b9a\u0bc6\u0bb2\u0bc1\u0ba4\u0bcd\u0ba4\u0bb2\u0bbe\u0bae\u0bbe",
+
         "prepaid",
         "online pay",
         "pay online",
@@ -238,6 +311,10 @@ def classify(text):
 
     # CONFIRMATION
     confirm_words = [
+        "\u0939\u093e\u0901, \u0938\u0939\u0940 \u0939\u0948",
+        "\u0939\u093e\u0902, \u0938\u0939\u0940 \u0939\u0948",
+        "\u0b86\u0bae\u0bcd, \u0b9a\u0bb0\u0bbf",
+
         "yes",
         "yes correct",
         "yes, correct",
@@ -282,14 +359,20 @@ def classify(text):
         return "confirm"
 
     # DELIVERY SLOT / RESCHEDULE
-    slot_words = [
+    date_words = [
         "tomorrow",
+        "next day",
         "day after tomorrow",
         "today",
-        "reschedule",
-        "another day",
-        "delivery date",
-        "change delivery date",
+        "parso",
+        "kal",
+        "aaj",
+        "आज",
+        "कल",
+        "परसों",
+        "நாளை"
+    ]
+    time_words = [
         "morning",
         "afternoon",
         "evening",
@@ -297,25 +380,55 @@ def classify(text):
         "dopahar",
         "shaam",
         "sham",
-        "parso",
-        "kal",
-        "aaj",
-        "आज",
-        "कल",
-        "परसों",
+        "மதியம்",
         "सुबह",
         "दोपहर",
         "शाम",
         "காலை",
-        "மாலை",
-        "நாளை"
+        "மாலை"
     ]
 
+    schedule_request_words = [
+        "reschedule",
+        "another day",
+        "delivery date",
+        "change delivery date",
+        "change the date",
+        "change date",
+        "schedule delivery",
+        "try again",
+        "deliver again",
+        "please deliver",
+    ]
+    has_schedule_request = any(
+        contains_term(t, word) for word in schedule_request_words
+    )
+    has_date = (
+        any(contains_term(t, word) for word in date_words)
+        or bool(re.search(r"\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b", t))
+        or bool(re.search(r"\b\d{1,2}\s+[a-z]+\s+\d{4}\b", t))
+        or bool(re.search(r"\b\d{4}-\d{1,2}-\d{1,2}\b", t))
+    )
+    has_time = any(
+        contains_term(t, word) for word in time_words
+    )
+    has_delivery_context = any(
+        contains_term(t, word)
+        for word in [
+            "delivery",
+            "deliver",
+            "shipment",
+            "courier",
+            "डिलीवरी",
+            "டெலிவரி",
+            "விநியோகம்",
+        ]
+    )
+
     if (
-        contains_any(t, slot_words)
-        or re.search(r"\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b", t)
-        or re.search(r"\b\d{1,2}\s+[a-z]+\s+\d{4}\b", t)
-        or re.search(r"\b\d{4}-\d{1,2}-\d{1,2}\b", t)
+        has_schedule_request
+        or (has_date and has_time)
+        or (has_date and has_delivery_context)
     ):
         return "slot"
 
@@ -355,7 +468,7 @@ PROMPTS = {
         ),
         "slot": (
             "Please choose a date within the next 3 days "
-            "(excluding Sunday) and a slot: morning, afternoon, "
+            " and a slot: morning, afternoon, "
             "or evening."
         ),
         "address": (
@@ -364,6 +477,10 @@ PROMPTS = {
         ),
         "prepaid": "Would you like to proceed with prepaid payment?",
         "confirm": "Please confirm by replying YES.",
+        "needs_human": (
+            "I can't verify this safely here, so I'm handing it to our "
+            "support team for review. No shipment change has been made."
+        ),
         "refuse": (
             "Understood. I will record that you do not want "
             "this delivery. Thank you."
@@ -401,7 +518,7 @@ PROMPTS = {
             "भुगतान का विकल्प चुनना चाहेंगे?"
         ),
         "slot": (
-            "कृपया अगले 3 दिनों में (रविवार छोड़कर) "
+            "कृपया अगले 3 दिनों में  "
             "तारीख और सुबह, दोपहर या शाम का समय बताएं।"
         ),
         "address": (
@@ -410,6 +527,11 @@ PROMPTS = {
         ),
         "prepaid": "क्या आप प्रीपेड भुगतान के साथ आगे बढ़ना चाहेंगे?",
         "confirm": "कृपया पुष्टि करने के लिए हाँ लिखें।",
+        "needs_human": (
+            "मैं इस मामले की यहाँ सुरक्षित रूप से पुष्टि नहीं कर सकता। "
+            "समीक्षा के लिए इसे हमारी सहायता टीम को भेज रहा हूँ। "
+            "शिपमेंट में कोई बदलाव नहीं किया गया है।"
+        ),
         "refuse": (
             "समझ गया। मैं रिकॉर्ड कर रहा हूँ कि आप "
             "यह डिलीवरी नहीं चाहते। धन्यवाद।"
@@ -446,7 +568,7 @@ PROMPTS = {
             "ya prepaid option chahenge?"
         ),
         "slot": (
-            "Agle 3 din mein (Sunday chhodkar) date aur "
+            "Agle 3 din mein  date aur "
             "morning, afternoon ya evening slot batayein."
         ),
         "address": (
@@ -458,6 +580,11 @@ PROMPTS = {
             "proceed karna chahenge?"
         ),
         "confirm": "Confirm karne ke liye YES likhiye.",
+        "needs_human": (
+            "Main yahan iski surakshit pushti nahi kar sakta. "
+            "Review ke liye ise support team ko bhej raha hoon. "
+            "Shipment mein koi badlav nahi hua hai."
+        ),
         "refuse": (
             "Theek hai. Main record kar raha hoon ki "
             "aap delivery nahi chahte. Dhanyavaad."
@@ -494,7 +621,7 @@ PROMPTS = {
             "அல்லது முன்பணம் செலுத்தவா விரும்புகிறீர்கள்?"
         ),
         "slot": (
-            "அடுத்த 3 நாட்களுக்குள் (ஞாயிற்றுக்கிழமை தவிர) "
+            "அடுத்த 3 நாட்களுக்குள்  "
             "தேதியையும் காலை, மதியம் அல்லது மாலை நேரத்தையும் தெரிவிக்கவும்."
         ),
         "address": (
@@ -503,6 +630,11 @@ PROMPTS = {
         ),
         "prepaid": "முன்பணம் செலுத்தும் முறையில் தொடர விரும்புகிறீர்களா?",
         "confirm": "உறுதிப்படுத்த YES அல்லது ஆம் என பதிலளிக்கவும்.",
+        "needs_human": (
+            "இதை இங்கே பாதுகாப்பாக உறுதிப்படுத்த முடியவில்லை. "
+            "மதிப்பாய்வுக்காக உதவிக் குழுவிற்கு அனுப்புகிறேன். "
+            "சரக்கில் எந்த மாற்றமும் செய்யப்படவில்லை."
+        ),
         "refuse": (
             "சரி. இந்த டெலிவரி வேண்டாம் என்ற உங்கள் விருப்பத்தை "
             "பதிவு செய்கிறேன். நன்றி."

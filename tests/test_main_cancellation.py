@@ -48,6 +48,21 @@ def test_pending_action_cancellation_does_not_write_to_tms(
         "read_pending",
         lambda cid: state["pending"],
     )
+    monkeypatch.setattr(
+        main,
+        "record_customer_activity",
+        lambda cid: True,
+    )
+    monkeypatch.setattr(
+        main,
+        "acquire_ai_processing_claim",
+        lambda cid: "test-claim",
+    )
+    monkeypatch.setattr(
+        main,
+        "release_ai_processing_claim",
+        lambda cid, token: None,
+    )
 
     def fake_save_pending(cid, pending):
         state["pending"] = pending

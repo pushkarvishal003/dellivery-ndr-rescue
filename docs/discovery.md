@@ -15,14 +15,20 @@ The current workflow relies on manual customer contact after a failed delivery a
 |---|---|
 | Contact rate | NDR shipments receiving a customer response / eligible NDR shipments contacted |
 | Resolution rate | Conversations reaching a verified actionable outcome / conversations started |
-| Rescue rate | Eligible NDR shipments with confirmed reattempt or corrected-address outcome / eligible NDR shipments |
+| Rescue rate | Eligible NDR shipments with a latest confirmed TMS reattempt, address, or prepaid write and no later confirmed RTO / eligible NDR shipments |
 | Reattempt success | Rescued shipments subsequently delivered / shipments reattempted |
 | RTO rate | Eligible NDR shipments eventually marked RTO / eligible NDR shipments in the same cohort |
 | Time to resolve | Median time from NDR creation to confirmed TMS outcome |
 | Human takeover rate | Conversations escalated for human review / conversations started |
 | API failure rate | Failed TMS operations / total TMS operations |
+| Estimated avoided RTO cost | Qualifying rescued shipments × configured estimate per shipment (default INR 175); excludes opted-out and RTO-confirmed shipments |
 
 **Safety targets:** Zero opt-out violations, duplicate write-backs, unconfirmed address changes and unsupported customer promises.
+
+Dashboard shipment KPIs count distinct normalized, valid AWBs and use the latest
+conversation state. Rescue and RTO metrics require the latest confirmed TMS
+writeback for the shipment. The avoided-cost figure is an estimate, not actual
+profit or confirmed savings.
 
 ## 3. Five-Day Pilot Scope
 
@@ -73,6 +79,19 @@ Begin with sandbox evaluation, followed by a small controlled cohort only after 
 - Use bounded retries rather than indefinite retries.
 - The current agent is deterministic and rule-based; live LLM integration is not active.
 - Production WhatsApp/SMS is not connected.
-- The dashboard does not yet have production-grade authentication or role-based access control; named operator assignment is not implemented.
+- NDR webhooks require `WEBHOOK_SECRET`, timestamp, event ID and HMAC signature
+  in production. Replay protection is persistent in SQLite.
+- Customer chat defaults to synthetic demonstration mode. Production can require
+  a configured signed verification secret without changing the demo URL.
+- Reminder scheduling is persistent and bounded. Eligibility excludes customer
+  replies, opt-outs, terminal conversations, and human takeover, and only one
+  reminder is prepared per conversation. Delivery is provider-configurable: an
+  unconfigured provider is `not_configured`, the development mock reports only
+  `queued`, and generic acknowledgements are never treated as confirmed
+  delivery. Delivery claims are atomic and use a stable idempotency key. HTTP
+  429 responses use bounded `Retry-After` retries; 5xx and transport failures
+  become `uncertain` and are not resent unless provider-side idempotency is
+  confirmed. Stale `sending` records recover to `uncertain` on restart.
+- Production authentication and role-based access can be enabled through environment configuration. The challenge/demo dashboard remains directly accessible by default.
 - TMS idempotency is used, but read-after-write reconciliation remains a production requirement.
 - No performance claims are made for the 2,000 NDR events or 300 real transcripts because the evaluation datasets were not supplied.

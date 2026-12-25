@@ -29,3 +29,6 @@ repair_dashboard.py
 docs/*_pre_*.md
 app/*before*.*
 pilot_pack/
+
+app/*.pre_*
+tests/*.pre_*
