@@ -188,6 +188,8 @@ def parse_delivery_request(text):
 
     if chosen_date < today or chosen_date > today + timedelta(days=3):
         return chosen_date, slot, "out_of_range"
+    if chosen_date.weekday() == 6:
+        return chosen_date, slot, "sunday"
     return chosen_date, slot, "valid"
 
 
@@ -1313,7 +1315,7 @@ async def incoming_message(
 
             if status != "valid":
                 response = (
-                    "Please provide a valid date (today to next 3 days) "
+                    "Please provide a valid date (today to next 3 days, excluding Sunday) "
                     "and a slot: morning, afternoon "
                     "or evening."
                     if lang == "en"

@@ -467,8 +467,8 @@ PROMPTS = {
             "or switch to prepaid?"
         ),
         "slot": (
-            "Please choose a date within the next 3 days "
-            " and a slot: morning, afternoon, "
+            "Please choose a date within the next 3 days, excluding Sunday, "
+            "and a slot: morning, afternoon, "
             "or evening."
         ),
         "address": (
