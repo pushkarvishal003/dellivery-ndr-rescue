@@ -1146,7 +1146,7 @@ def test_reminder_delivery_migration_preserves_and_separates_references(
         assert rows["legacy-reference"]["idempotency_key"] is None
         assert c.execute(
             "SELECT MAX(version) FROM schema_migrations"
-        ).fetchone()[0] == 8
+        ).fetchone()[0] == store.SCHEMA_VERSION
         delivery_columns = {
             row["name"]
             for row in c.execute("PRAGMA table_info(reminder_deliveries)")

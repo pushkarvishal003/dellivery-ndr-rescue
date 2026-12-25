@@ -589,3 +589,144 @@ def test_existing_active_duplicates_are_reused_without_modification(
         ]
     finally:
         connection.close()
+
+def test_new_conversation_saves_encrypted_whatsapp_contact_mapping(
+    temporary_ops_database,
+    monkeypatch
+):
+    monkeypatch.setattr(
+        security,
+        "WHATSAPP_PHONE_HASH_SECRET",
+        "test-whatsapp-hash-secret-at-least-32-chars"
+    )
+
+    customer_phone = "919876543210"
+
+    class FakeTMS:
+        async def shipment(self, awb):
+            return {
+                "status": "NDR",
+                "customer": {
+                    "name": "Test Customer",
+                    "phone": customer_phone,
+                    "preferred_language": "en"
+                }
+            }
+
+        async def request(self, method, path, params=None):
+            return {
+                "data": [{
+                    "awb": params["awb"],
+                    "status": "open",
+                    "reason_code": "TEST_REASON"
+                }]
+            }
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(main, "client", lambda key: FakeTMS())
+
+    result = asyncio.run(
+        main.start_conversation(
+            main.Start(
+                awb="TEST-WHATSAPP-MAPPING",
+                tms_api_key="test-key"
+            )
+        )
+    )
+
+    conversation_id = result["conversation_id"]
+    expected_hash = security.whatsapp_phone_hash(customer_phone)
+
+    connection = store.db()
+    try:
+        row = connection.execute(
+            """
+            SELECT conversation_id, wa_id_hash, phone_encrypted
+            FROM whatsapp_contacts
+            WHERE conversation_id=?
+            """,
+            (conversation_id,)
+        ).fetchone()
+
+        assert row is not None
+        assert row["conversation_id"] == conversation_id
+        assert row["wa_id_hash"] == expected_hash
+        assert row["phone_encrypted"] != customer_phone
+        assert security.decrypt_address(row["phone_encrypted"]) == customer_phone
+
+        active_contact = store.find_active_whatsapp_contact(expected_hash)
+        assert active_contact is not None
+        assert active_contact["conversation_id"] == conversation_id
+        assert active_contact["phone"] == customer_phone
+    finally:
+        connection.close()
+
+
+def test_new_conversation_without_customer_phone_still_succeeds(
+    temporary_ops_database,
+    monkeypatch
+):
+    monkeypatch.setattr(
+        security,
+        "WHATSAPP_PHONE_HASH_SECRET",
+        "test-whatsapp-hash-secret-at-least-32-chars"
+    )
+
+    class FakeTMS:
+        async def shipment(self, awb):
+            return {
+                "status": "NDR",
+                "customer": {
+                    "name": "Test Customer",
+                    "preferred_language": "en"
+                }
+            }
+
+        async def request(self, method, path, params=None):
+            return {
+                "data": [{
+                    "awb": params["awb"],
+                    "status": "open",
+                    "reason_code": "TEST_REASON"
+                }]
+            }
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(main, "client", lambda key: FakeTMS())
+
+    result = asyncio.run(
+        main.start_conversation(
+            main.Start(
+                awb="TEST-WHATSAPP-NO-PHONE",
+                tms_api_key="test-key"
+            )
+        )
+    )
+
+    assert result["conversation_id"]
+
+    connection = store.db()
+    try:
+        row = connection.execute(
+            """
+            SELECT COUNT(*) AS total
+            FROM whatsapp_contacts
+            WHERE conversation_id=?
+            """,
+            (result["conversation_id"],)
+        ).fetchone()
+
+        assert row["total"] == 0
+
+        conversation = connection.execute(
+            "SELECT status FROM conversations WHERE id=?",
+            (result["conversation_id"],)
+        ).fetchone()
+
+        assert conversation["status"] == "open"
+    finally:
+        connection.close()

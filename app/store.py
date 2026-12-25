@@ -5,7 +5,7 @@ from .config import DATABASE_PATH
 from .config import SQLITE_BUSY_TIMEOUT_MS, SQLITE_WAL
 
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 10
 
 
 def _apply_migrations(c):
@@ -191,6 +191,53 @@ def _apply_migrations(c):
                 "ADD COLUMN provider_accepted INTEGER NOT NULL DEFAULT 0"
             )
 
+    if version < 9:
+        migrations.extend(
+            [
+                '''
+                CREATE TABLE IF NOT EXISTS whatsapp_contacts (
+                    conversation_id TEXT PRIMARY KEY,
+                    wa_id_hash TEXT NOT NULL,
+                    phone_encrypted TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                ''',
+                '''
+                CREATE INDEX IF NOT EXISTS idx_whatsapp_contacts_hash
+                ON whatsapp_contacts(wa_id_hash)
+                ''',
+                '''
+                CREATE TABLE IF NOT EXISTS whatsapp_inbound_events (
+                    message_id TEXT PRIMARY KEY,
+                    wa_id_hash TEXT,
+                    conversation_id TEXT,
+                    received_at TEXT NOT NULL,
+                    processed_at TEXT,
+                    status TEXT NOT NULL DEFAULT 'received',
+                    error_category TEXT
+                )
+                ''',
+                '''
+                CREATE INDEX IF NOT EXISTS idx_whatsapp_inbound_status
+                ON whatsapp_inbound_events(status, received_at)
+                ''',
+            ]
+        )
+    if version < 10:
+        migrations.extend(
+            [
+                "ALTER TABLE whatsapp_inbound_events ADD COLUMN reply_encrypted TEXT",
+                "ALTER TABLE whatsapp_inbound_events ADD COLUMN send_status TEXT NOT NULL DEFAULT 'not_ready'",
+                "ALTER TABLE whatsapp_inbound_events ADD COLUMN provider_message_id TEXT",
+                "ALTER TABLE whatsapp_inbound_events ADD COLUMN send_attempted_at TEXT",
+                """
+                CREATE INDEX IF NOT EXISTS idx_whatsapp_send_status
+                ON whatsapp_inbound_events(send_status, received_at)
+                """,
+            ]
+        )
+
     c.execute("BEGIN IMMEDIATE")
     try:
         for statement in migrations:
@@ -324,5 +371,265 @@ def get_conversation(cid):
             (cid,)
         ).fetchall()
         return dict(row) if row else None, [dict(x) for x in msgs]
+    finally:
+        c.close()
+
+
+# WHATSAPP STORAGE HELPERS
+
+def save_whatsapp_contact(conversation_id, wa_id_hash, phone):
+    """Store an encrypted WhatsApp phone mapping for a conversation."""
+    if not conversation_id or not wa_id_hash or not phone:
+        raise ValueError("Conversation ID, phone hash and phone are required.")
+
+    from .security import encrypt_address
+
+    encrypted_phone = encrypt_address(str(phone))
+    now = datetime.now(timezone.utc).isoformat()
+
+    c = db()
+    try:
+        c.execute(
+            """
+            INSERT INTO whatsapp_contacts
+                (conversation_id, wa_id_hash, phone_encrypted, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(conversation_id) DO UPDATE SET
+                wa_id_hash=excluded.wa_id_hash,
+                phone_encrypted=excluded.phone_encrypted,
+                updated_at=excluded.updated_at
+            """,
+            (conversation_id, wa_id_hash, encrypted_phone, now, now),
+        )
+        c.commit()
+    finally:
+        c.close()
+
+
+def find_whatsapp_contact(wa_id_hash):
+    """Find a WhatsApp contact by keyed hash and decrypt its phone locally."""
+    if not wa_id_hash:
+        return None
+
+    from .security import decrypt_address
+
+    c = db()
+    try:
+        rows = c.execute(
+            """
+            SELECT conversation_id, wa_id_hash, phone_encrypted
+            FROM whatsapp_contacts
+            WHERE wa_id_hash=?
+            ORDER BY updated_at DESC
+            """,
+            (wa_id_hash,),
+        ).fetchall()
+
+        if len(rows) != 1:
+            return None
+
+        row = dict(rows[0])
+        row["phone"] = decrypt_address(row.pop("phone_encrypted"))
+        return row
+    finally:
+        c.close()
+
+
+
+def find_active_whatsapp_contact(wa_id_hash):
+    """Return one unambiguous open conversation for a hashed WhatsApp sender."""
+    if not wa_id_hash:
+        return None
+
+    from .security import decrypt_address
+
+    c = db()
+    try:
+        rows = c.execute(
+            """
+            SELECT wc.conversation_id, wc.wa_id_hash, wc.phone_encrypted,
+                   cv.status
+            FROM whatsapp_contacts AS wc
+            JOIN conversations AS cv ON cv.id = wc.conversation_id
+            WHERE wc.wa_id_hash = ?
+              AND cv.status = 'open'
+            ORDER BY cv.created_at DESC
+            """,
+            (wa_id_hash,),
+        ).fetchall()
+
+        # Never guess if more than one open conversation matches this sender.
+        if len(rows) != 1:
+            return None
+
+        result = dict(rows[0])
+        result["phone"] = decrypt_address(result.pop("phone_encrypted"))
+        return result
+    finally:
+        c.close()
+
+
+def claim_whatsapp_inbound(message_id, wa_id_hash=None, conversation_id=None):
+    """Atomically claim a Meta message ID. Returns False for duplicates."""
+    if not message_id:
+        raise ValueError("WhatsApp message ID is required.")
+
+    now = datetime.now(timezone.utc).isoformat()
+    c = db()
+    try:
+        cursor = c.execute(
+            """
+            INSERT OR IGNORE INTO whatsapp_inbound_events
+                (message_id, wa_id_hash, conversation_id, received_at, status)
+            VALUES (?, ?, ?, ?, 'received')
+            """,
+            (message_id, wa_id_hash, conversation_id, now),
+        )
+        c.commit()
+        return cursor.rowcount == 1
+    finally:
+        c.close()
+
+
+def update_whatsapp_inbound_event(
+    message_id, status, error_category=None, conversation_id=None
+):
+    """Update inbound processing state without storing raw error or message text."""
+    allowed = {"received", "processing", "processed", "failed"}
+    if status not in allowed:
+        raise ValueError("Invalid WhatsApp inbound status.")
+    if not message_id:
+        raise ValueError("WhatsApp message ID is required.")
+
+    now = datetime.now(timezone.utc).isoformat()
+    c = db()
+    try:
+        cursor = c.execute(
+            """
+            UPDATE whatsapp_inbound_events
+            SET status=?,
+                error_category=?,
+                conversation_id=COALESCE(?, conversation_id),
+                processed_at=CASE WHEN ? IN ('processed', 'failed') THEN ? ELSE processed_at END
+            WHERE message_id=?
+            """,
+            (status, error_category, conversation_id, status, now, message_id),
+        )
+        c.commit()
+        return cursor.rowcount == 1
+    finally:
+        c.close()
+
+
+# WHATSAPP INBOUND REPLY DELIVERY HELPERS
+
+def get_whatsapp_inbound_event(message_id):
+    """Read an inbound event and decrypt its reply only for local sending."""
+    if not message_id:
+        return None
+
+    from .security import decrypt_secret
+
+    c = db()
+    try:
+        row = c.execute(
+            "SELECT * FROM whatsapp_inbound_events WHERE message_id=?",
+            (message_id,),
+        ).fetchone()
+
+        if not row:
+            return None
+
+        result = dict(row)
+        encrypted = result.pop("reply_encrypted", None)
+        result["reply_text"] = decrypt_secret(encrypted) if encrypted else None
+        return result
+    finally:
+        c.close()
+
+def save_whatsapp_reply(message_id, reply_text, conversation_id=None):
+    """Encrypt and persist a reply once; never overwrite an existing reply."""
+    if not message_id or not isinstance(reply_text, str) or not reply_text.strip():
+        raise ValueError("Message ID and non-empty reply are required.")
+
+    from .security import encrypt_secret
+
+    encrypted = encrypt_secret(reply_text)
+    now = datetime.now(timezone.utc).isoformat()
+
+    c = db()
+    try:
+        cursor = c.execute(
+            """
+            UPDATE whatsapp_inbound_events
+            SET reply_encrypted=?,
+                send_status='ready',
+                status='processed',
+                conversation_id=COALESCE(?, conversation_id),
+                processed_at=?,
+                error_category=NULL
+            WHERE message_id=?
+              AND reply_encrypted IS NULL
+              AND send_status='not_ready'
+              AND status IN ('received', 'processing')
+            """,
+            (encrypted, conversation_id, now, message_id),
+        )
+        c.commit()
+        return cursor.rowcount == 1
+    finally:
+        c.close()
+
+def claim_whatsapp_send(message_id):
+    """Atomically claim a ready reply. A sending/uncertain reply cannot be resent."""
+    if not message_id:
+        raise ValueError("WhatsApp message ID is required.")
+
+    now = datetime.now(timezone.utc).isoformat()
+    c = db()
+    try:
+        cursor = c.execute(
+            """
+            UPDATE whatsapp_inbound_events
+            SET send_status='sending',
+                send_attempted_at=?,
+                error_category=NULL
+            WHERE message_id=?
+              AND send_status='ready'
+              AND reply_encrypted IS NOT NULL
+            """,
+            (now, message_id),
+        )
+        c.commit()
+        return cursor.rowcount == 1
+    finally:
+        c.close()
+
+def finish_whatsapp_send(message_id, status, provider_message_id=None,
+                         error_category=None):
+    """Record Meta send result. Only a currently sending event can transition."""
+    allowed = {"sent", "uncertain", "failed"}
+    if status not in allowed:
+        raise ValueError("Invalid WhatsApp send status.")
+    if not message_id:
+        raise ValueError("WhatsApp message ID is required.")
+    if status == "sent" and not provider_message_id:
+        raise ValueError("Provider message ID is required for sent status.")
+
+    c = db()
+    try:
+        cursor = c.execute(
+            """
+            UPDATE whatsapp_inbound_events
+            SET send_status=?,
+                provider_message_id=COALESCE(?, provider_message_id),
+                error_category=?
+            WHERE message_id=?
+              AND send_status='sending'
+            """,
+            (status, provider_message_id, error_category, message_id),
+        )
+        c.commit()
+        return cursor.rowcount == 1
     finally:
         c.close()

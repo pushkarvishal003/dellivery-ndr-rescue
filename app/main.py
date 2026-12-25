@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, HTTPException, Depends, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse
 from starlette.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -28,16 +28,36 @@ from .config import (
     CHAT_VERIFICATION_SECRET,
     CHAT_TOKEN_SECRET,
     CHAT_TOKEN_TTL_SECONDS,
+    WHATSAPP_APP_SECRET,
+    WHATSAPP_WEBHOOK_VERIFY_TOKEN,
 )
 from .tms import TMSClient
-from .store import db, event, add_message, get_conversation
+from .whatsapp import (
+    send_text_message,
+    WHATSAPP_PHONE_NUMBER_ID,
+)
+from .store import (
+    db, event, add_message, get_conversation,
+    save_whatsapp_contact,
+    find_whatsapp_contact,
+    find_active_whatsapp_contact,
+    claim_whatsapp_inbound,
+    update_whatsapp_inbound_event,
+    get_whatsapp_inbound_event,
+    save_whatsapp_reply,
+    claim_whatsapp_send,
+    finish_whatsapp_send,
+)
 from .agent import (
     detect_language,
     classify,
     is_explicit_rto_confirmation,
     reply,
 )
-from .security import mask_pii, encrypt_address, decrypt_address, encrypt_secret, decrypt_secret
+from .security import (
+    mask_pii, encrypt_address, decrypt_address,
+    encrypt_secret, decrypt_secret, whatsapp_phone_hash,
+)
 from .reminders import (
     cancel_automated_reminder,
     create_initial_reminder,
@@ -709,15 +729,21 @@ async def start_conversation(
         if ndr.get("status") == "closed":
             raise HTTPException(409, "This NDR is already closed")
 
-        customer = shipment.get("customer") or {}
+        customer = ndr.get("customer") or shipment.get("customer") or {}
         if not isinstance(customer, dict):
             customer = {}
 
         name = (
             customer.get("name")
-            or shipment.get("customer_name")
             or ndr.get("customer_name")
+            or shipment.get("customer_name")
             or "Customer"
+        )
+
+        customer_phone = (
+            customer.get("phone")
+            or ndr.get("phone")
+            or shipment.get("customer_phone")
         )
 
         lang = (
@@ -777,6 +803,19 @@ async def start_conversation(
 
         first = reply(lang, "start", name=name, awb=awb, reason=reason)
         add_message(cid, "assistant", first)
+
+        # Store a WhatsApp contact mapping only when the TMS supplied a valid phone.
+        if customer_phone:
+            try:
+                phone_hash = whatsapp_phone_hash(str(customer_phone))
+                save_whatsapp_contact(
+                    conversation_id=cid,
+                    wa_id_hash=phone_hash,
+                    phone=str(customer_phone),
+                )
+            except (ValueError, RuntimeError):
+                # Do not expose customer phone data in logs or break the evaluation flow.
+                pass
         event(awb, "conversation_started", f"conversation={cid}; language={lang}")
         return {"conversation_id": cid, "messages": [{"text": first}]}
     except HTTPException:
@@ -1026,6 +1065,15 @@ async def incoming_message(
         if request is None:
             raise HTTPException(401, "Operator authentication required")
         require_operator(request)
+
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(400, "Message cannot be empty")
+
+    return await _process_incoming_message(conversation_id, text)
+
+
+async def _process_incoming_message(conversation_id: str, text: str):
     conv, _ = get_conversation(conversation_id)
 
     if not conv:
@@ -1036,11 +1084,6 @@ async def incoming_message(
             409,
             "Conversation is already closed or needs human review"
         )
-
-    text = (body.text or "").strip()
-
-    if not text:
-        raise HTTPException(400, "Message cannot be empty")
 
     claim_token = acquire_ai_processing_claim(conversation_id)
     try:
@@ -1589,6 +1632,8 @@ async def incoming_message(
             await t.close()
         finally:
             release_ai_processing_claim(conversation_id, claim_token)
+
+
 @app.get("/api/conversations/{conversation_id}")
 async def conversation_detail(
     conversation_id: str,
@@ -1671,3 +1716,219 @@ async def shipment_timeline(
         return {"awb": awb, "timeline": timeline}
     finally:
         c.close()
+
+
+# META WHATSAPP CLOUD API WEBHOOK
+@app.get("/api/webhooks/whatsapp")
+async def whatsapp_webhook_verify(request: Request):
+    mode = request.query_params.get("hub.mode", "")
+    token = request.query_params.get("hub.verify_token", "")
+    challenge = request.query_params.get("hub.challenge", "")
+
+    if (
+        mode != "subscribe"
+        or not WHATSAPP_WEBHOOK_VERIFY_TOKEN
+        or not token
+        or not hmac.compare_digest(token, WHATSAPP_WEBHOOK_VERIFY_TOKEN)
+        or not challenge
+    ):
+        raise HTTPException(403, "Webhook verification failed")
+
+    return PlainTextResponse(challenge)
+
+
+@app.post("/api/webhooks/whatsapp")
+async def whatsapp_webhook_receive(request: Request):
+    if not WHATSAPP_APP_SECRET or not WHATSAPP_PHONE_NUMBER_ID:
+        raise HTTPException(503, "WhatsApp webhook is not configured")
+
+    raw_body = await request.body()
+    signature = request.headers.get("X-Hub-Signature-256", "")
+
+    if not signature.startswith("sha256="):
+        raise HTTPException(401, "Missing webhook signature")
+
+    expected = "sha256=" + hmac.new(
+        WHATSAPP_APP_SECRET.encode("utf-8"),
+        raw_body,
+        hashlib.sha256,
+    ).hexdigest()
+
+    if not hmac.compare_digest(signature, expected):
+        raise HTTPException(401, "Invalid webhook signature")
+
+    try:
+        payload = json.loads(raw_body)
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(400, "Invalid webhook JSON") from None
+
+    if not isinstance(payload, dict) or payload.get("object") != "whatsapp_business_account":
+        raise HTTPException(400, "Unsupported webhook object")
+
+    processed = 0
+    ignored = 0
+
+    for entry in payload.get("entry", []):
+        if not isinstance(entry, dict):
+            continue
+
+        for change in entry.get("changes", []):
+            if not isinstance(change, dict):
+                continue
+
+            value = change.get("value") or {}
+            metadata = value.get("metadata") or {}
+
+            # Do not accept messages addressed to another WhatsApp number.
+            if str(metadata.get("phone_number_id", "")) != WHATSAPP_PHONE_NUMBER_ID:
+                ignored += 1
+                continue
+
+            for message in value.get("messages", []):
+                if not isinstance(message, dict) or message.get("type") != "text":
+                    ignored += 1
+                    continue
+
+                message_id = str(message.get("id") or "").strip()
+                sender = str(message.get("from") or "").strip()
+                message_text = str(
+                    (message.get("text") or {}).get("body") or ""
+                ).strip()
+
+                if (
+                    not message_id
+                    or not sender.isdigit()
+                    or not 8 <= len(sender) <= 15
+                    or not message_text
+                    or len(message_text) > 4096
+                ):
+                    ignored += 1
+                    continue
+
+                try:
+                    sender_hash = whatsapp_phone_hash(sender)
+
+                    # Claim the Meta message ID before processing anything.
+                    # Duplicate webhook deliveries never repeat an AI/TMS action.
+                    claimed = claim_whatsapp_inbound(
+                        message_id,
+                        wa_id_hash=sender_hash,
+                    )
+                    if not claimed:
+                        ignored += 1
+                        continue
+
+                    contact = find_active_whatsapp_contact(sender_hash)
+                    if not contact:
+                        update_whatsapp_inbound_event(
+                            message_id,
+                            "failed",
+                            error_category="unmatched_or_ambiguous_contact",
+                        )
+                        ignored += 1
+                        continue
+
+                    conversation_id = contact["conversation_id"]
+
+                    update_whatsapp_inbound_event(
+                        message_id,
+                        "processing",
+                        conversation_id=conversation_id,
+                    )
+
+                    try:
+                        result = await _process_incoming_message(
+                            conversation_id,
+                            message_text,
+                        )
+                    except Exception:
+                        update_whatsapp_inbound_event(
+                            message_id,
+                            "failed",
+                            error_category="message_processing_failed",
+                            conversation_id=conversation_id,
+                        )
+                        ignored += 1
+                        continue
+
+                    messages = result.get("messages", []) if isinstance(result, dict) else []
+                    reply_text = (
+                        str(messages[0].get("text") or "").strip()
+                        if messages and isinstance(messages[0], dict)
+                        else ""
+                    )
+
+                    if not reply_text:
+                        update_whatsapp_inbound_event(
+                            message_id,
+                            "failed",
+                            error_category="empty_agent_reply",
+                            conversation_id=conversation_id,
+                        )
+                        ignored += 1
+                        continue
+
+                    saved = save_whatsapp_reply(
+                        message_id,
+                        reply_text,
+                        conversation_id=conversation_id,
+                    )
+                    if not saved:
+                        update_whatsapp_inbound_event(
+                            message_id,
+                            "failed",
+                            error_category="reply_persistence_failed",
+                            conversation_id=conversation_id,
+                        )
+                        ignored += 1
+                        continue
+
+                    # Only a single worker can claim this persisted reply.
+                    if not claim_whatsapp_send(message_id):
+                        ignored += 1
+                        continue
+
+                    try:
+                        # Use Meta's verified sender ID as the reply recipient.
+                        send_result = await send_text_message(sender, reply_text)
+                        provider_id = (
+                            send_result.get("message_id")
+                            if isinstance(send_result, dict)
+                            else None
+                        )
+
+                        if not provider_id:
+                            finish_whatsapp_send(
+                                message_id,
+                                "uncertain",
+                                error_category="provider_ack_missing",
+                            )
+                            ignored += 1
+                            continue
+
+                        finish_whatsapp_send(
+                            message_id,
+                            "sent",
+                            provider_message_id=provider_id,
+                        )
+                        processed += 1
+
+                    except Exception:
+                        # The provider may have accepted the message before a
+                        # network failure. Never automatically resend it.
+                        finish_whatsapp_send(
+                            message_id,
+                            "uncertain",
+                            error_category="provider_delivery_uncertain",
+                        )
+                        ignored += 1
+
+                except Exception:
+                    # Do not log phone numbers, message text, tokens or raw errors.
+                    ignored += 1
+
+    return {
+        "status": "ok",
+        "processed": processed,
+        "ignored": ignored,
+    }
