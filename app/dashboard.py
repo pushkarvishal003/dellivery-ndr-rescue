@@ -81,7 +81,7 @@ def _normalized_metrics_awb(value):
 # --------------------------------------------------
 
 
-LIVE_NDR_CACHE_TTL_SECONDS = 60
+LIVE_NDR_CACHE_TTL_SECONDS = 300
 _live_ndr_cache = None
 _live_ndr_cache_time = 0.0
 _live_ndr_cache_client_class = None
