@@ -2552,6 +2552,8 @@ async function takeover(id, button) {
         return;
     }
 
+    if (button) button.disabled = true;
+
     try {
 
         await getJSON(
@@ -2668,14 +2670,14 @@ async function loadReminderStatus() {
             cards.appendChild(card);
         }
         el("reminderProviderStatus").textContent =
-            "Provider: " + String(data.provider || "not configured") +
+            "Provider: " + (data.provider === "mock" ? "MOCK (Development/Test - no real messages sent)" : String(data.provider || "Not configured")) +
             " | Provider idempotency: " +
             (data.provider_idempotent ? "enabled" : "not verified/configured");
         const scheduler = data.last_scheduler_run
             ? new Date(data.last_scheduler_run).toLocaleString()
             : "No scheduler run recorded";
         const next = data.next_scheduled_reminder == null
-            ? "none"
+            ? "Not scheduled"
             : new Date(Number(data.next_scheduled_reminder) * 1000)
                 .toLocaleString();
         el("reminderSchedulerStatus").textContent =
